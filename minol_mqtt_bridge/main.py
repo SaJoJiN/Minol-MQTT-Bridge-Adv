@@ -1,8 +1,10 @@
 import time
 import json
 import os
+import csv
 import logging
 import sys
+from datetime import datetime
 import paho.mqtt.client as mqtt
 from minol_connector import MinolConnector
 
@@ -70,9 +72,6 @@ def publish_discovery_config(sensor_type, unique_id, name, unit, icon, device_cl
         "name": name,
         "unique_id": f"minol_{unique_id}",
         "state_topic": f"minol/{unique_id}/state",
-        "unit_of_measurement": unit,
-        "device_class": device_class,
-        "state_class": state_class,
         "icon": icon,
         "platform": "mqtt",
         "device": {
@@ -83,6 +82,12 @@ def publish_discovery_config(sensor_type, unique_id, name, unit, icon, device_cl
         }
     }
 
+    if unit:
+        payload["unit_of_measurement"] = unit
+    if device_class:
+        payload["device_class"] = device_class
+    if state_class:
+        payload["state_class"] = state_class
     if attributes_topic:
         payload["json_attributes_topic"] = attributes_topic
 
@@ -101,13 +106,47 @@ def publish_attributes(unique_id, attributes):
     mqtt_client.publish(topic, json.dumps(attributes), qos=0, retain=True)
 
 
-def run_sync():
-    """
-    Main sync cycle: authenticate, fetch data, and publish to MQTT.
+def export_history_csv(data):
+    """Export monthly timeline data to CSV for Home Assistant import_statistics."""
+    csv_paths = ["/config/minol_history_import.csv", "/data/minol_history_import.csv"]
+    target_path = next((p for p in csv_paths if os.path.isdir(os.path.dirname(p))), None)
+    if not target_path:
+        return
 
-    Publishes total consumption sensors, per-room/device sensors,
-    DIN comparison sensors, and customer info.
-    """
+    mapping = {
+        "heating": ("sensor.minol_heating_total", "kWh"),
+        "hot_water": ("sensor.minol_hot_water_total", "m³"),
+        "cold_water": ("sensor.minol_cold_water_total", "m³"),
+    }
+
+    rows = []
+    for cat_key, (stat_id, unit) in mapping.items():
+        if cat_key not in data or "timeline" not in data[cat_key]:
+            continue
+        timeline = [e for e in data[cat_key]["timeline"] if e.get("label") != "REF" and e.get("period_int")]
+        timeline.sort(key=lambda x: str(x.get("period_int")))
+
+        running_sum = 0.0
+        for entry in timeline:
+            p_int = str(entry.get("period_int"))
+            if len(p_int) == 6:
+                val = float(entry.get("value", 0) or 0)
+                running_sum = round(running_sum + val, 3)
+                date_str = f"28.{p_int[4:6]}.{p_int[:4]} 23:00"
+                rows.append([stat_id, unit, date_str, running_sum, running_sum])
+
+    if rows:
+        try:
+            with open(target_path, "w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f, delimiter=";")
+                writer.writerow(["statistic_id", "unit", "start", "state", "sum"])
+                writer.writerows(rows)
+            logger.info(f"Exported {len(rows)} historical entries to {target_path}")
+        except Exception as e:
+            logger.warning(f"Could not write CSV export: {e}")
+
+def run_sync():
+    """Main sync cycle: authenticate, fetch data, and publish true meter readings to MQTT."""
     connector = MinolConnector(config["minol_email"], config["minol_password"], config["base_url"])
 
     logger.info("Starting authentication...")
@@ -116,16 +155,16 @@ def run_sync():
         return
 
     logger.info("Fetching consumption data...")
-    data = connector.get_consumption_data(months_back=12, force_update=True)
+    data = connector.get_consumption_data(months_back=24, force_update=True)
 
     if not data:
         logger.error("No data received.")
         return
 
+    export_history_csv(data)
+
     user_info = connector.user_info
     if user_info:
-        logger.info("Publishing customer data sensor...")
-
         address_parts = [
             user_info.get("addrStreet", ""),
             user_info.get("addrHouseNum", ""),
@@ -147,53 +186,51 @@ def run_sync():
         }
 
         publish_discovery_config(
-            "info",
-            "customer_info",
-            "Minol Customer Info",
-            "",
-            "mdi:account",
-            None,
-            state_class=None,
-            attributes_topic="minol/customer_info/attributes"
+            "info", "customer_info", "Minol Customer Info", "", "mdi:account", None,
+            state_class=None, attributes_topic="minol/customer_info/attributes"
         )
         publish_state("customer_info", customer_attrs.get("customer_number", "N/A"))
         publish_attributes("customer_info", customer_attrs)
 
     def calculate_din_comparison(timeline):
-        """Calculate percentage above/below DIN average."""
         if not timeline:
             return None
-
         try:
-            total_actual = sum(
-                float(entry.get("value", 0) or 0)
-                for entry in timeline
-                if entry and entry.get("label") != "REF"
-            )
-            total_ref = sum(
-                float(entry.get("value", 0) or 0)
-                for entry in timeline
-                if entry and entry.get("label") == "REF"
-            )
-
+            total_actual = sum(float(e.get("value", 0) or 0) for e in timeline if e and e.get("label") != "REF")
+            total_ref = sum(float(e.get("value", 0) or 0) for e in timeline if e and e.get("label") == "REF")
             if total_ref > 0:
-                diff_percent = ((total_actual - total_ref) / total_ref) * 100
-                return round(diff_percent, 1)
+                return round(((total_actual - total_ref) / total_ref) * 100, 1)
         except (TypeError, ValueError) as e:
             logger.warning(f"Error calculating DIN comparison: {e}")
-
         return None
 
-    if "heating" in data and "total_consumption" in data["heating"]:
-        val = data["heating"]["total_consumption"]
-        timeline = data["heating"].get("timeline", [])
+    def publish_category_total(category_key, uid, name, default_unit, icon, default_device_class):
+        if category_key not in data or "error" in data[category_key]:
+            return
+
+        rooms = data[category_key].get("by_room", [])
+        timeline = data[category_key].get("timeline", [])
         din_comparison = calculate_din_comparison(timeline)
 
-        # Build timeline attributes
+        total_reading = round(sum(float(r.get("reading", 0) or 0) for r in rooms), 3)
+        period_consumption = round(float(data[category_key].get("total_consumption", 0) or 0), 3)
+
+        raw_units = {str(r.get("unit", "")).upper() for r in rooms if r.get("unit")}
+        unit = default_unit
+        device_class = default_device_class
+        if category_key == "heating" and raw_units and "KWH" not in raw_units:
+            unit = "EH"
+            device_class = None
+
+        state_val = total_reading if total_reading > 0 else period_consumption
+
         timeline_attrs = {
+            "total_meter_reading": total_reading,
+            "period_consumption": period_consumption,
             "monthly_data": [
                 {
                     "period": entry.get("period"),
+                    "period_int": entry.get("period_int"),
                     "value": entry.get("value", 0),
                     "label": entry.get("label", "")
                 }
@@ -204,82 +241,17 @@ def run_sync():
         }
 
         publish_discovery_config(
-            "heating",
-            "heating_total",
-            "Minol Heating Total",
-            "kWh",
-            "mdi:radiator",
-            "energy",
-            state_class="total_increasing",
-            attributes_topic="minol/heating_total/attributes"
+            category_key, uid, name, unit, icon, device_class,
+            state_class="total_increasing", attributes_topic=f"minol/{uid}/attributes"
         )
-        publish_state("heating_total", val)
-        publish_attributes("heating_total", timeline_attrs)
+        publish_state(uid, state_val)
+        publish_attributes(uid, timeline_attrs)
 
-    if "hot_water" in data and "total_consumption" in data["hot_water"]:
-        val = data["hot_water"]["total_consumption"]
-        timeline = data["hot_water"].get("timeline", [])
-        din_comparison = calculate_din_comparison(timeline)
+    publish_category_total("heating", "heating_total", "Minol Heating Total", "kWh", "mdi:radiator", "energy")
+    publish_category_total("hot_water", "hot_water_total", "Minol Hot Water Total", "m³", "mdi:water-thermometer", "water")
+    publish_category_total("cold_water", "cold_water_total", "Minol Cold Water Total", "m³", "mdi:water-pump", "water")
 
-        timeline_attrs = {
-            "monthly_data": [
-                {
-                    "period": entry.get("period"),
-                    "value": entry.get("value", 0),
-                    "label": entry.get("label", "")
-                }
-                for entry in timeline
-            ],
-            "din_comparison_percent": din_comparison,
-            "last_update": data.get("timestamp", ""),
-        }
-
-        publish_discovery_config(
-            "water",
-            "hot_water_total",
-            "Minol Hot Water Total",
-            "m³",
-            "mdi:water-thermometer",
-            "water",
-            state_class="total_increasing",
-            attributes_topic="minol/hot_water_total/attributes"
-        )
-        publish_state("hot_water_total", val)
-        publish_attributes("hot_water_total", timeline_attrs)
-
-    if "cold_water" in data and "total_consumption" in data["cold_water"]:
-        val = data["cold_water"]["total_consumption"]
-        timeline = data["cold_water"].get("timeline", [])
-        din_comparison = calculate_din_comparison(timeline)
-
-        timeline_attrs = {
-            "monthly_data": [
-                {
-                    "period": entry.get("period"),
-                    "value": entry.get("value", 0),
-                    "label": entry.get("label", "")
-                }
-                for entry in timeline
-            ],
-            "din_comparison_percent": din_comparison,
-            "last_update": data.get("timestamp", ""),
-        }
-
-        publish_discovery_config(
-            "water",
-            "cold_water_total",
-            "Minol Cold Water Total",
-            "m³",
-            "mdi:water-pump",
-            "water",
-            state_class="total_increasing",
-            attributes_topic="minol/cold_water_total/attributes"
-        )
-        publish_state("cold_water_total", val)
-        publish_attributes("cold_water_total", timeline_attrs)
-
-    def process_rooms_extended(category_key, category_name, unit, icon, device_class):
-        """Process room data and publish sensors with extended attributes and monthly history."""
+    def process_rooms_extended(category_key, category_name, default_unit, icon, default_device_class):
         if category_key not in data or "by_room" not in data[category_key]:
             return
 
@@ -290,11 +262,20 @@ def run_sync():
             device_num = room.get("device_number", "")
 
             safe_room = "".join(c for c in r_name if c.isalnum()).lower() \
-                .replace("ä","ae").replace("ö","oe").replace("ü","ue").replace("ß","ss")
+                .replace("ä", "ae").replace("ö", "oe").replace("ü", "ue").replace("ß", "ss")
             safe_device = "".join(c for c in str(device_num) if c.isalnum())
             uid = f"{category_key}_{safe_room}_{safe_device}" if safe_device else f"{category_key}_{safe_room}"
 
-            val = room.get("consumption", 0)
+            reading_val = float(room.get("reading", 0) or 0)
+            consumption_val = float(room.get("consumption", 0) or 0)
+            val = reading_val if reading_val > 0 else consumption_val
+
+            raw_unit = str(room.get("unit", "")).upper()
+            unit = default_unit
+            device_class = default_device_class
+            if category_key == "heating" and raw_unit and raw_unit != "KWH":
+                unit = raw_unit
+                device_class = None
 
             device_suffix = f" ({device_num})" if device_num else ""
             sensor_name = f"Minol {r_name} {category_name}{device_suffix}"
@@ -302,34 +283,23 @@ def run_sync():
             extended_attrs = {
                 "room_name": r_name,
                 "device_number": device_num,
-                "current_reading": room.get("reading", 0),
+                "current_reading": reading_val,
                 "initial_reading": room.get("initial_reading", 0),
-                "consumption": val,
+                "period_consumption": consumption_val,
                 "evaluation_factor": room.get("evaluation_score", 0),
-                "unit_raw": room.get("unit", ""),
+                "unit_raw": raw_unit,
                 "consumption_evaluated": room.get("consumption_evaluated", 0),
-            }
-
-            extended_attrs["monthly_history"] = {
-                "overall_timeline": [
-                    {
-                        "period": entry.get("period"),
-                        "value": entry.get("value", 0),
-                    }
-                    for entry in overall_timeline
-                ],
-                "note": "Per-room timeline not available from API. Showing overall consumption timeline.",
+                "monthly_history": {
+                    "overall_timeline": [
+                        {"period": e.get("period"), "value": e.get("value", 0)}
+                        for e in overall_timeline
+                    ]
+                }
             }
 
             publish_discovery_config(
-                category_key,
-                uid,
-                sensor_name,
-                unit,
-                icon,
-                device_class,
-                state_class="total_increasing",
-                attributes_topic=f"minol/{uid}/attributes"
+                category_key, uid, sensor_name, unit, icon, device_class,
+                state_class="total_increasing", attributes_topic=f"minol/{uid}/attributes"
             )
             publish_state(uid, val)
             publish_attributes(uid, extended_attrs)
@@ -338,42 +308,27 @@ def run_sync():
     process_rooms_extended("hot_water", "Hot Water", "m³", "mdi:water-thermometer", "water")
     process_rooms_extended("cold_water", "Cold Water", "m³", "mdi:water-pump", "water")
 
-    def publish_din_comparison(category_key, category_name, unit):
-        """Publish dedicated DIN comparison sensor."""
+    def publish_din_comparison(category_key, category_name):
         if category_key not in data or "timeline" not in data[category_key]:
             return
-
-        timeline = data[category_key]["timeline"]
-        din_comparison = calculate_din_comparison(timeline)
-
+        din_comparison = calculate_din_comparison(data[category_key]["timeline"])
         if din_comparison is not None:
             uid = f"{category_key}_din_comparison"
-            sensor_name = f"Minol {category_name} DIN Comparison"
-
             publish_discovery_config(
-                category_key,
-                uid,
-                sensor_name,
-                "%",
-                "mdi:chart-line",
-                None,
-                state_class="measurement",
-                attributes_topic=f"minol/{uid}/attributes"
+                category_key, uid, f"Minol {category_name} DIN Comparison", "%", "mdi:chart-line", None,
+                state_class="measurement", attributes_topic=f"minol/{uid}/attributes"
             )
             publish_state(uid, din_comparison)
-
-            interpretation = "above average" if din_comparison > 0 else "below average"
-            attrs = {
-                "interpretation": interpretation,
+            publish_attributes(uid, {
+                "interpretation": "above average" if din_comparison > 0 else "below average",
                 "din_comparison_percent": din_comparison,
-            }
-            publish_attributes(uid, attrs)
+            })
 
-    publish_din_comparison("heating", "Heating", "kWh")
-    publish_din_comparison("hot_water", "Hot Water", "m³")
-    publish_din_comparison("cold_water", "Cold Water", "m³")
+    publish_din_comparison("heating", "Heating")
+    publish_din_comparison("hot_water", "Hot Water")
+    publish_din_comparison("cold_water", "Cold Water")
 
-    logger.info("Data published to MQTT successfully with all enhancements!")
+    logger.info("Data published to MQTT successfully with true meter readings!")
 
 
 if __name__ == "__main__":
